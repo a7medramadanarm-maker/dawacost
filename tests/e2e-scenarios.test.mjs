@@ -1,0 +1,216 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as hostNs from '../server/local/index.ts';
+const startLocalHost = hostNs.startLocalHost ?? hostNs.default.startLocalHost;
+import * as domainNs from '../lib/domain-v2.ts';
+const calculateAdmissionRange = domainNs.calculateAdmissionRange ?? domainNs.default.calculateAdmissionRange;
+const migration = new URL('../database/migrations/0001_dawacost_next.sql', import.meta.url).pathname;
+const dataDir = mkdtempSync(join(tmpdir(), 'dcnext-data-'));
+const usbDir = mkdtempSync(join(tmpdir(), 'dcnext-usb-'));
+let host;
+let base;
+let token;
+const api = async (method, path, body, auth = true) => {
+    const res = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json', ...(auth && token ? { Authorization: `Bearer ${token}` } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    const json = await res.json().catch(() => ({}));
+    return { status: res.status, json };
+};
+const S = {};
+const sum = (lines) => Math.round(lines.reduce((a, l) => a + l.medicationSubtotal, 0) * 100) / 100;
+const costOf = async (admissionId, from, to) => {
+    const { json: t } = await api('GET', `/api/admissions/${admissionId}/treatment`);
+    const { json: a } = await api('GET', `/api/admissions/${admissionId}`);
+    return calculateAdmissionRange(from, to, a.admission, t.versions, t.serviceRates);
+};
+const addDrug = (name, cost, effectiveFrom = '2026-10-01') => api('POST', `/api/admissions/${S.adm1}/courses`, { nameAr: name }).then(async ({ json }) => {
+    const v = await api('POST', `/api/courses/${json.course.id}/versions`, { effectiveFrom, status: 'active', concentration: '500mg', dosePerAdministration: 1, administrationsPerDay: 1, costPerUnit: cost, dosageUnit: 'قرص' });
+    assert.equal(v.status, 201, JSON.stringify(v.json));
+    return json.course.id;
+});
+test('setup: host starts offline on loopback, manager configured, writes need login', async () => {
+    host = await startLocalHost({ dataDirectory: dataDir, migrationFile: migration, host: '127.0.0.1', port: 0 });
+    base = `http://127.0.0.1:${host.port}`;
+    assert.equal((await api('POST', '/api/setup', { username: 'ahmed@example.com', password: '12345678' }, false)).status, 201);
+    assert.equal((await api('POST', '/api/patients', { fullName: 'x', patientCode: 'x' }, false)).status, 401, 'write without login is refused');
+    const login = await api('POST', '/api/auth/login', { username: 'ahmed@example.com', password: '12345678' }, false);
+    token = login.json.token;
+    assert.ok(token);
+});
+test('1. create patient and new admission', async () => {
+    const p = await api('POST', '/api/patients', { fullName: 'مريض اختبار', patientCode: 'P-100' });
+    assert.equal(p.status, 201);
+    S.patient = p.json.patient.id;
+    const a = await api('POST', `/api/patients/${S.patient}/admissions`, { admittedOn: '2026-10-01', department: 'باطنة', ward: '2' });
+    assert.equal(a.status, 201);
+    S.adm1 = a.json.admission.id;
+    assert.equal((await api('GET', '/api/patients', null, false)).json.patients.length, 1, 'read works without login (Android viewer)');
+});
+test('2. add five medications', async () => {
+    S.courses = [];
+    for (const [i, n] of ['د1', 'د2', 'د3', 'د4', 'د5'].entries())
+        S.courses.push(await addDrug(n, 10 * (i + 1)));
+    const { json } = await api('GET', `/api/admissions/${S.adm1}/treatment`);
+    assert.equal(json.courses.length, 5);
+    const day = (await costOf(S.adm1, '2026-10-05', '2026-10-05'))[0];
+    assert.equal(day.medicationSubtotal, 150);
+});
+test('3-6. change only drug 3 concentration/cost from 10 Dec; others untouched; old version ends 9 Dec', async () => {
+    const before = (await api('GET', `/api/admissions/${S.adm1}/treatment`)).json.versions.filter((v) => v.courseId !== S.courses[2]);
+    const r = await api('POST', `/api/courses/${S.courses[2]}/versions`, { effectiveFrom: '2026-10-10', status: 'active', concentration: '1000mg', dosePerAdministration: 1, administrationsPerDay: 1, costPerUnit: 60, dosageUnit: 'قرص' });
+    assert.equal(r.status, 201, JSON.stringify(r.json));
+    const t = (await api('GET', `/api/admissions/${S.adm1}/treatment`)).json;
+    const mine = t.versions.filter((v) => v.courseId === S.courses[2]).sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+    assert.equal(mine.length, 2, 'both versions kept');
+    assert.equal(mine[0].effectiveTo, '2026-10-09');
+    assert.equal(mine[0].concentration, '500mg');
+    assert.equal(mine[1].concentration, '1000mg');
+    assert.equal(mine[1].effectiveTo, null);
+    const after = t.versions.filter((v) => v.courseId !== S.courses[2]);
+    assert.deepEqual(after, before, 'the other four medications are byte-identical');
+    assert.ok(t.events.some((e) => e.eventType === 'modified' && e.recordedBy === 'ahmed@example.com'), 'audit records who changed it');
+    assert.equal((await costOf(S.adm1, '2026-10-09', '2026-10-09'))[0].medicationSubtotal, 150, '9 Dec uses old price');
+    assert.equal((await costOf(S.adm1, '2026-10-10', '2026-10-10'))[0].medicationSubtotal, 180, '10 Dec uses new price');
+});
+test('retroactive/undated and overlapping changes are rejected', async () => {
+    assert.notEqual((await api('POST', `/api/courses/${S.courses[0]}/versions`, { status: 'active', concentration: '1', dosePerAdministration: 1, administrationsPerDay: 1, costPerUnit: 1 })).status, 201, 'no effective date');
+    const dup = await api('POST', `/api/courses/${S.courses[2]}/versions`, { effectiveFrom: '2026-10-10', status: 'active', concentration: '2', dosePerAdministration: 1, administrationsPerDay: 1, costPerUnit: 1 });
+    assert.equal(dup.status, 409, 'same effective date twice is a conflict');
+    const before = await api('POST', `/api/courses/${S.courses[0]}/versions`, { effectiveFrom: '2026-09-30', status: 'active', concentration: '1', dosePerAdministration: 1, administrationsPerDay: 1, costPerUnit: 1 });
+    assert.notEqual(before.status, 201, 'before admission date rejected');
+});
+test('7-9. pause one drug, add a new drug mid-stay, resume the paused drug', async () => {
+    const pause = await api('POST', `/api/courses/${S.courses[1]}/versions`, { effectiveFrom: '2026-10-12', status: 'paused', concentration: '500mg', dosePerAdministration: 1, administrationsPerDay: 1, costPerUnit: 20 });
+    assert.equal(pause.status, 201, JSON.stringify(pause.json));
+    assert.equal((await costOf(S.adm1, '2026-10-12', '2026-10-12'))[0].medicationSubtotal, 160, 'paused drug (20) removed, rest unchanged');
+    const newDrug = await addDrug('د6', 5, '2026-10-13');
+    assert.equal((await costOf(S.adm1, '2026-10-13', '2026-10-13'))[0].medicationSubtotal, 165);
+    const resume = await api('POST', `/api/courses/${S.courses[1]}/versions`, { effectiveFrom: '2026-10-14', status: 'active', concentration: '500mg', dosePerAdministration: 1, administrationsPerDay: 1, costPerUnit: 20 });
+    assert.equal(resume.status, 201);
+    assert.equal(resume.json.event.eventType, 'resumed');
+    assert.equal((await costOf(S.adm1, '2026-10-14', '2026-10-14'))[0].medicationSubtotal, 185);
+    const d1 = (await costOf(S.adm1, '2026-10-01', '2026-10-05'));
+    assert.ok(d1.every((d) => d.medicationSubtotal === 150), 'history before changes untouched');
+});
+test('14. service percentage: 10% from admission, change later does not rewrite old days', async () => {
+    assert.equal((await api('POST', `/api/admissions/${S.adm1}/service-rates`, { effectiveFrom: '2026-10-01', ratePercent: 10 })).status, 409, 'cannot duplicate start date');
+    const r = await api('POST', `/api/admissions/${S.adm1}/service-rates`, { effectiveFrom: '2026-10-15', ratePercent: 20 });
+    assert.equal(r.status, 201, JSON.stringify(r.json));
+    const early = (await costOf(S.adm1, '2026-10-14', '2026-10-14'))[0];
+    const late = (await costOf(S.adm1, '2026-10-15', '2026-10-15'))[0];
+    assert.equal(early.serviceRatePercent, 0);
+    assert.equal(late.serviceRatePercent, 20);
+    assert.equal(late.serviceAmount, 37);
+    assert.equal(late.finalTotal, 222);
+});
+test('11. discharge closes and archives the stay; nothing is deleted', async () => {
+    const d = await api('PATCH', `/api/admissions/${S.adm1}/discharge`, { dischargedOn: '2026-10-20' });
+    assert.equal(d.status, 200);
+    const a = (await api('GET', `/api/admissions/${S.adm1}`)).json.admission;
+    assert.equal(a.status, 'closed');
+    assert.equal(a.dischargedOn, '2026-10-20');
+    assert.equal((await api('POST', `/api/admissions/${S.adm1}/courses`, { nameAr: 'بعد الخروج' })).status, 400, 'closed stay refuses edits');
+    assert.equal((await api('GET', `/api/admissions/${S.adm1}/treatment`)).json.versions.length >= 8, true);
+    assert.equal((await costOf(S.adm1, '2026-10-21', '2026-10-21'))[0].medicationSubtotal, 0, 'no cost after discharge');
+    S.costAtDischarge = sum(await costOf(S.adm1, '2026-10-01', '2026-10-20'));
+});
+test('12. readmission: new independent stay, treatment NOT restored', async () => {
+    const a = await api('POST', `/api/patients/${S.patient}/admissions`, { admittedOn: '2026-10-25', department: 'باطنة', ward: '3' });
+    assert.equal(a.status, 201);
+    S.adm2 = a.json.admission.id;
+    const t = (await api('GET', `/api/admissions/${S.adm2}/treatment`)).json;
+    assert.equal(t.courses.length, 0);
+    assert.equal(t.versions.length, 0);
+    assert.equal((await costOf(S.adm2, '2026-10-26', '2026-10-26'))[0].medicationSubtotal, 0);
+    assert.equal((await api('GET', `/api/patients/${S.patient}/admissions`)).json.admissions.length, 2);
+    assert.equal((await api('POST', `/api/patients/${S.patient}/admissions`, { admittedOn: '2026-10-15', department: 'x', ward: '' })).status >= 400, true, 'overlapping stay refused');
+    assert.equal(sum(await costOf(S.adm1, '2026-10-01', '2026-10-20')), S.costAtDischarge, 'old stay cost unchanged');
+});
+test('13. monthly department report', async () => {
+    const r = await api('GET', '/api/reports/monthly?month=2026-10&status=all&asOfDate=2026-10-31', null, false);
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    const rep = r.json.report;
+    assert.ok(rep.rows.length >= 1);
+    const row = rep.rows.find((x) => x.admissionId === S.adm1);
+    assert.ok(row, 'discharged stay appears');
+    assert.equal(row.days, 20);
+    assert.equal(rep.finalTotal, Math.round((rep.medicationTotal + rep.serviceAmount) * 100) / 100);
+    assert.equal(row.medicationTotal, S.costAtDischarge);
+});
+test('15/16/17. manual + planned backup to USB folder, restore, verify data', async () => {
+    const snapshot = (await api('GET', '/api/patients', null, false)).json.patients.length;
+    const b = await api('POST', '/api/backups', { directory: usbDir });
+    assert.equal(b.status, 201, JSON.stringify(b.json));
+    assert.ok(existsSync(b.json.backup.path));
+    assert.equal(b.json.backup.counts.patients, 1);
+    const verify = await api('POST', '/api/backups/verify', { path: b.json.backup.path });
+    assert.equal(verify.status, 200);
+    const plan = await api('POST', '/api/backups/plans', { name: 'USB يومي', directory: usbDir, frequency: 'daily', timeOfDay: '00:00' });
+    assert.equal(plan.status, 201);
+    const edited = await api('PATCH', `/api/backups/plans/${plan.json.plan.id}`, { timeOfDay: '03:30', frequency: 'weekly' });
+    assert.equal(edited.json.plan.frequency, 'weekly');
+    assert.ok(existsSync(b.json.backup.path), 'editing a plan does not touch old backups');
+    const extra = await api('POST', '/api/patients', { fullName: 'بعد النسخة', patientCode: 'P-200' });
+    assert.equal((await api('GET', '/api/patients', null, false)).json.patients.length, snapshot + 1);
+    assert.equal((await api('POST', '/api/backups/restore', { path: b.json.backup.path })).status, 400);
+    const rest = await api('POST', '/api/backups/restore', { path: b.json.backup.path, confirm: 'RESTORE' });
+    assert.equal(rest.status, 200, JSON.stringify(rest.json));
+    assert.ok(existsSync(rest.json.safetyBackup.path), 'current data protected before restore');
+    assert.equal((await api('GET', '/api/patients', null, false)).json.patients.length, snapshot, 'post-backup patient is gone after restore');
+    const t = (await api('GET', `/api/admissions/${S.adm1}/treatment`)).json;
+    assert.equal(t.courses.length, 6);
+    assert.ok(t.events.length >= 8);
+    assert.equal(sum(await costOf(S.adm1, '2026-10-01', '2026-10-20')), S.costAtDischarge, 'costs identical after restore');
+    assert.equal((await api('POST', '/api/auth/login', { username: 'ahmed@example.com', password: '12345678' }, false)).status, 200, 'manager login survives restore');
+    const undo = await api('POST', '/api/backups/restore', { path: rest.json.safetyBackup.path, confirm: 'RESTORE' });
+    assert.equal(undo.status, 200);
+    assert.equal((await api('GET', '/api/patients', null, false)).json.patients.length, snapshot + 1);
+});
+test('restore refuses damaged, tampered and foreign files', async () => {
+    const list = (await api('GET', '/api/backups')).json.backups.filter((b) => b.reason === 'manual');
+    const good = list[0];
+    const tampered = join(usbDir, 'tampered.sqlite');
+    const bytes = readFileSync(good.path);
+    bytes[bytes.length - 50] ^= 0xff;
+    writeFileSync(tampered, bytes);
+    writeFileSync(tampered + '.json', readFileSync(good.manifestPath));
+    const r1 = await api('POST', '/api/backups/restore', { path: tampered, confirm: 'RESTORE' });
+    assert.equal(r1.status, 400);
+    assert.match(r1.json.error, /checksum/);
+    const junk = join(usbDir, 'junk.sqlite');
+    writeFileSync(junk, 'not a database');
+    assert.notEqual((await api('POST', '/api/backups/restore', { path: junk, confirm: 'RESTORE' })).status, 200);
+    const before = (await api('GET', '/api/patients', null, false)).json.patients.length;
+    assert.ok(before >= 1, 'live data intact after refused restores');
+});
+test('scheduled backups run when due and never delete without keepLast', async () => {
+    const bk = await import('../server/local/backup.ts');
+    const BackupService = bk.BackupService ?? bk.default.BackupService;
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(join(dataDir, 'dawacost-next.sqlite'));
+    const svc = new BackupService(db, dataDir);
+    const plans = svc.listPlans();
+    assert.equal(plans.length, 1);
+    const later = new Date(Date.now() + 8 * 86400000);
+    later.setHours(12, 0, 0, 0);
+    const made = svc.runDuePlans(later);
+    assert.equal(made.length, 1);
+    assert.equal(made[0].reason, 'scheduled');
+    assert.equal(svc.runDuePlans(later).length, 0, 'not run twice in the same slot');
+    assert.ok(svc.listBackups().length >= 4);
+    db.close();
+});
+test('data survives closing and reopening the app (offline persistence)', async () => {
+    await host.close();
+    host = await startLocalHost({ dataDirectory: dataDir, migrationFile: migration, host: '127.0.0.1', port: 0 });
+    base = `http://127.0.0.1:${host.port}`;
+    assert.ok((await api('GET', '/api/patients', null, false)).json.patients.length >= 1);
+    const t = (await api('GET', `/api/admissions/${S.adm1}/treatment`)).json;
+    assert.equal(t.courses.length, 6);
+});
+test.after(async () => { try {
+    await host.close();
+}
+catch { } rmSync(dataDir, { recursive: true, force: true }); rmSync(usbDir, { recursive: true, force: true }); });

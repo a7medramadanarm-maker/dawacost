@@ -1,0 +1,45 @@
+diff --git a/dist/cjs/modules/useResponderEvents/ResponderTouchHistoryStore.js b/dist/cjs/modules/useResponderEvents/ResponderTouchHistoryStore.js
+index b596e16eb65e8101176d85eaa68742e58d8bdadc..a64a3efdf0446ab7d9bef2f7dd84ccb266bac6a6 100644
+--- a/dist/cjs/modules/useResponderEvents/ResponderTouchHistoryStore.js
++++ b/dist/cjs/modules/useResponderEvents/ResponderTouchHistoryStore.js
+@@ -66,7 +66,9 @@ function getTouchIdentifier(_ref) {
+       console.error('Touch identifier %s is greater than maximum supported %s which causes ' + 'performance issues backfilling array locations for all of the indices.', identifier, MAX_TOUCH_BANK);
+     }
+   }
+-  return identifier;
++  // Firefox for iOS can return negative touch identifiers. These become
++  // non-index array properties, which the active-touch scan cannot find.
++  return identifier < 0 ? Math.abs(identifier) % MAX_TOUCH_BANK : identifier;
+ }
+ function recordTouchStart(touch, touchHistory) {
+   var identifier = getTouchIdentifier(touch);
+diff --git a/dist/modules/useResponderEvents/ResponderTouchHistoryStore.js b/dist/modules/useResponderEvents/ResponderTouchHistoryStore.js
+index 6f47ae6aa0188238460607ae60d5e9273fa6400b..13affc49dc44f3fd7ac19bd752069a8b02e5e63c 100644
+--- a/dist/modules/useResponderEvents/ResponderTouchHistoryStore.js
++++ b/dist/modules/useResponderEvents/ResponderTouchHistoryStore.js
+@@ -62,7 +62,9 @@ function getTouchIdentifier(_ref) {
+       console.error('Touch identifier %s is greater than maximum supported %s which causes ' + 'performance issues backfilling array locations for all of the indices.', identifier, MAX_TOUCH_BANK);
+     }
+   }
+-  return identifier;
++  // Firefox for iOS can return negative touch identifiers. These become
++  // non-index array properties, which the active-touch scan cannot find.
++  return identifier < 0 ? Math.abs(identifier) % MAX_TOUCH_BANK : identifier;
+ }
+ function recordTouchStart(touch, touchHistory) {
+   var identifier = getTouchIdentifier(touch);
+diff --git a/src/modules/useResponderEvents/ResponderTouchHistoryStore.js b/src/modules/useResponderEvents/ResponderTouchHistoryStore.js
+index 12f3a0246b03df0b4fd50ea61bb61ba201dc7c4b..af5be9f1dd764dc3a5824c73f4639c0dc4dee565 100644
+--- a/src/modules/useResponderEvents/ResponderTouchHistoryStore.js
++++ b/src/modules/useResponderEvents/ResponderTouchHistoryStore.js
+@@ -91,7 +91,9 @@ function getTouchIdentifier({ identifier }: Touch): number {
+       );
+     }
+   }
+-  return identifier;
++  // Firefox for iOS can return negative touch identifiers. These become
++  // non-index array properties, which the active-touch scan cannot find.
++  return identifier < 0 ? Math.abs(identifier) % MAX_TOUCH_BANK : identifier;
+ }
+ 
+ function recordTouchStart(touch: Touch, touchHistory): void {
